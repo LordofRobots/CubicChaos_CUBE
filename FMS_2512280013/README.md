@@ -1,177 +1,321 @@
 # CubicChaos Field Management System (FMS)
 
 ## Overview
-This firmware runs the CubicChaos Field Management System on an ESP32-based controller.  
-It manages wireless communication with all game cubes, runs the match timeline, calculates scores, hosts the operator web interface, and provides live diagnostics over Wi-Fi.
+This firmware runs on the **ESP32-based field controller** for CubicChaos. It is the central authority for match timing, cube coordination, scoring, operator control, diagnostics, and browser-based monitoring.
 
-The FMS acts as the central controller for the CubicChaos game by:
-- pairing with cubes over ESP-NOW
-- polling cubes for live state
-- sending color and game-state commands
-- tracking score based on cube face and color state
-- serving a browser-based control and diagnostics interface
-- broadcasting real-time match data with Server-Sent Events (SSE)
+The FMS sketch brings together these major responsibilities:
+- robust Wi-Fi connectivity
+- ESP-NOW pairing and cube polling
+- game-state and timeline control
+- score calculation from cube state
+- browser UI hosting and live updates
+- onboard sound and diagnostic LED feedback
 
-## Main Functions
-The FMS firmware handles six primary jobs:
+## FMS Architecture Diagram
+```mermaid
+flowchart TB
+    Browser["Operator Browser"]
 
-1. **Cube management**
-   - Tracks up to 16 cubes
-   - Handles pairing and peer registration
-   - Monitors presence, health, uptime, face, stability, and protocol version
+    subgraph Network["Network Layer"]
+        WiFi["Wi-Fi + mDNS"]
+        Web["AsyncWebServer\nPages + API + SSE"]
+    end
 
-2. **Match control**
-   - Controls game states such as standby, start, in-game, endgame, and reset
-   - Runs a timed match sequence
-   - Applies system-wide state and color behavior to all connected cubes
+    subgraph Control["Control Layer"]
+        Engine["Game Engine\nTimeline + Score + State"]
+        Snapshot["Snapshot Builders\nJSON + Diag + Wi-Fi"]
+    end
 
-3. **Scoring**
-   - Calculates blue and orange alliance scores
-   - Evaluates cube face state and assigned color level
-   - Maintains live scoreboard values throughout the match
+    subgraph Device["Device Coordination Layer"]
+        Comms["ESP-NOW Comms\nPairing + Polling + Commands"]
+        Peers["Peer Table\nHealth + Presence + Color"]
+    end
 
-4. **Wireless scheduling**
-   - Uses event-driven ESP-NOW communication
-   - Polls cubes in slots
-   - applies response timeout and inter-slot gap timing
-   - sends command packets shortly after polling
+    subgraph LocalIO["Local Feedback"]
+        Sound["FmsSoundSystemLEDC"]
+        Diag["DiagLedSystem"]
+    end
 
-5. **Web interface**
-   - Hosts a control page and diagnostics page over Wi-Fi
-   - Supports start, reset, and cube identify actions
-   - pushes live state to the browser using SSE
+    Cubes["Connected Cubes"]
 
-6. **Diagnostics and operator feedback**
-   - Local status LEDs
-   - onboard sound output
-   - diagnostic endpoints for field state and Wi-Fi details
-   - mDNS support for easy local access
+    Browser --> Web
+    WiFi --> Web
+    WiFi --> Comms
+    Web --> Snapshot
+    Snapshot --> Engine
+    Engine --> Comms
+    Comms --> Peers
+    Peers --> Snapshot
+    Comms --> Cubes
+    Engine --> Sound
+    Engine --> Diag
+```
 
-## Network and Access
-### Wi-Fi
-The FMS connects as a station to:
-- SSID: `minibot_fms`
+## Hardware Used By This Firmware
+### Main pins
+- `SOUND_PIN = 32`
+- `DIAG_LED_PIN = 33`
+- `FMS_SEL_PIN = 36`
 
-It retries connection robustly and caches its assigned IP.
+### Attached hardware
+- ESP32
+- piezo or buzzer on the sound pin
+- 4-pixel diagnostic LED ring/strip
+- boot-time FMS select input on GPIO 36
 
-### mDNS
-The firmware starts an mDNS service so the interface can be reached by local hostname instead of IP.
+### FMS identity selection
+`GPIO 36` is sampled at boot to choose the active FMS identity.
 
-## Hardware
-### Main Pins
-- `SOUND_PIN` = GPIO 32
-- `DIAG_LED_PIN` = GPIO 33
-- `FMS_SEL_PIN` = GPIO 36
+Current behavior:
+- one switch state selects FMS ID 1
+- the other selects FMS ID 2
+- if the state changes after boot, the controller reboots to avoid running with the wrong identity
 
-### FMS ID Selection
-The FMS ID is selected from the boot state of `GPIO 36`.  
-This allows multiple field identities or field-side selection behavior without reflashing firmware.
+This allows the same firmware image to support more than one field identity.
 
-## Wireless Protocol
-The FMS uses protocol version `5` and communicates with cubes using:
+## Shared Protocol And State Model
+The FMS speaks protocol version `5` and controls these system states:
+- `SYS_STANDBY`
+- `SYS_GAME_START`
+- `SYS_IN_GAME`
+- `SYS_TIME_GATE`
+- `SYS_END_GAME`
+- `SYS_RESET`
+
+Packet types used by the FMS:
 - `MSG_PAIR_REQ`
 - `MSG_PAIR_ACK`
 - `MSG_POLL`
 - `MSG_STATUS`
 - `MSG_CMD`
 
-### Communication model
-- cubes request pairing
-- FMS accepts matching cubes
-- FMS polls cubes one at a time
-- cubes respond with live status
-- FMS sends command packets containing system state, color, and optional identify beep requests
+## Code Walkthrough
+### 1. Wi-Fi bring-up and recovery
+The first major responsibility is normal network access.
 
-## Cube Data Tracked
-For each cube, the FMS maintains:
-- MAC address / cube ID
-- current face
-- stability
-- uptime
-- current assigned color
-- last seen time
-- protocol version
-- poll/response health history
+Important functions:
+- `connectWiFiRobust_()`
+- `ipIsValid_()`
+- `resyncEspNowChannelAndPeers_()`
+
+Major behavior:
+- connects in station mode to the configured SSID
+- retries several times before giving up
+- rejects a "connected" state if the IP address is still invalid
+- caches the assigned IP string for the UI
+- reinitializes ESP-NOW peers if Wi-Fi reconnects or the channel changes
+- restarts the device if recovery fails repeatedly
+
+This keeps the controller reachable and keeps radio coordination aligned with the current Wi-Fi channel.
+
+### 2. Peer tracking and cube health
+The `Peer` structure is the heart of cube tracking.
+
+For each cube, the FMS records:
+- MAC address and formatted ID
+- latest face and stability state
+- uptime reported by the cube
+- current game color assignment
+- poll sequence and slot state
+- rolling health history across the last 20 results
+- presence timing
 - identify status
-- presence and communication quality
+- last protocol version seen
 
-## Match Timeline
-The firmware includes built-in timeline control for a full match cycle.  
-It manages:
-- standby
-- game start
-- in-game progression
-- timed gates
-- endgame
-- reset
+Supporting helpers such as `recordResult_()`, `goodCount20_()`, `healthName_()`, and `shouldRemovePeer_()` turn that raw data into useful health and cleanup decisions.
 
-Score and UI state are updated live during the match.
+Why it matters:
+- operators can tell whether a cube is present and healthy
+- long-dead peers can be removed automatically
+- diagnostics can distinguish healthy, marginal, and failing links
 
-## Scoring Model
-The FMS computes alliance scores from connected cube states.  
-It distinguishes between:
-- blue alliance cubes
-- orange alliance cubes
-- level 1 vs level 2 color assignments
+### 3. ESP-NOW pairing and polling
+The FMS owns the network schedule.
 
-This allows real-time scoreboard tracking directly from cube telemetry.
+Important functions:
+- `onRecv()`
+- `sendPairAck_()`
+- `sendPoll_()`
+- `sendCmdRaw_()`
+- `commsTickFast_()`
 
-## Web Interface
-The firmware hosts a browser-based operator interface with:
-- match start button
-- match stop/reset button
-- live score display
-- match timer
-- current game state
-- cube count
-- per-cube status cards
-- cube identify control
-- diagnostics access
+Major behavior:
+- accepts pair requests only for the currently selected FMS ID
+- registers cubes as ESP-NOW peers on the active channel
+- polls cubes one at a time in a round-robin scheduler
+- expects a matching `MSG_STATUS` response for the active poll sequence
+- closes a slot quickly on success or after timeout on failure
+- sends normal command packets shortly after polling
+- tracks success/failure history per cube
 
-## Web Endpoints
-### Main pages
-- `/` or `/control` — main control interface
-- `/diag` — diagnostic page
+This event-driven scheduler is one of the most important parts of the firmware because it keeps status collection deterministic without blocking the main loop.
+
+### 4. Game-state and scoring engine
+The `GameState` structure and timeline helpers manage match flow.
+
+Important functions:
+- `enterStandby()`
+- `enterStart()`
+- `enterInGame()`
+- `enterTimeGate()`
+- `enterEndGame()`
+- `enterReset()`
+- `timelineTick()`
+- `processFaceChange()`
+- `tallyGateScores()`
+
+Major behavior:
+- tracks whether the match is running
+- measures elapsed match time up to 90 seconds
+- alternates the next white cube assignment between blue and orange
+- upgrades a cube to level 2 when it changes away from its prior alliance state
+- tallies gate scores at timed milestones
+- transitions automatically through the match timeline
+
+Scoring model in practice:
+- white cubes start unclaimed
+- the first valid face-change event during `SYS_IN_GAME` assigns a cube to blue or orange, alternating by pull order
+- later face changes can move that cube to the opposite alliance at level 2
+- timed score gates count how many cubes currently belong to blue level 1, blue level 2, orange level 1, and orange level 2
+
+This is the main logic to inspect if you want to change game rules.
+
+### 5. Snapshot building and browser data
+The FMS continuously builds a compact JSON view of field state.
+
+Important functions:
+- `buildSnapshot()`
+- `snapshotPtr()`
+- `buildDiagText_()`
+- `buildWifiJson_()`
+
+Major behavior:
+- stores the latest field snapshot in a double-buffered JSON structure
+- exposes score, timer, cube count, cube health, protocol info, and state labels
+- publishes operator-facing text diagnostics and Wi-Fi diagnostics
+- feeds both polling endpoints and the live event stream
+
+This section is what makes the web UI feel immediate and authoritative.
+
+### 6. Web UI and HTTP endpoints
+The sketch contains embedded HTML for the main views and serves them through `AsyncWebServer`.
+
+Important objects:
+- `server`
+- `events`
+- `VIEW_HTML`
+- `CTRL_HTML`
+- `DIAG_HTML`
+- `setupWeb()`
+
+Major capabilities:
+- scoreboard page at `/`
+- control page at `/control`
+- diagnostics page at `/diag`
+- JSON state endpoint at `/api/state`
+- plain-text diagnostics at `/api/diag`
+- Wi-Fi diagnostics at `/api/wifi`
+- match control actions at `/api/start` and `/api/reset`
+- per-cube identify trigger at `/api/identify`
+- live Server-Sent Events stream at `/events`
+
+The pages update from the live snapshot so operators can watch score and cube status in real time without refreshing.
+
+### 7. Sound system
+`FmsSoundSystemLEDC` provides non-blocking audio cues.
+
+Major features:
+- startup sound when the FMS boots
+- tone sequences for time-gate and reset transitions
+- countdown beeps during the last 10 seconds of in-game time
+- LEDC support adapted to modern ESP32 Arduino cores
+
+These cues make it easier to operate the field without staring only at the screen.
+
+### 8. Diagnostic LED system
+`DiagLedSystem` drives the four FMS diagnostic LEDs.
+
+Major behaviors:
+- boot hold indication
+- Wi-Fi disconnected chase pattern
+- standby breathing effect
+- game start chase
+- in-game rainbow
+- time-gate white
+- endgame red hold followed by red chase
+- red overlay if fewer than the expected number of cubes are connected
+
+This gives at-a-glance information even without opening the browser UI.
+
+### 9. Main loop orchestration
+The `loop()` function keeps the whole controller responsive.
+
+It repeatedly:
+- applies any queued start/reset request from the web layer
+- watches the FMS ID switch for changes
+- updates pending identify bursts
+- updates diagnostic LEDs
+- advances the match timeline
+- services the sound system
+- runs fast cube communications
+- refreshes snapshots and pushes SSE updates
+- monitors Wi-Fi health and reconnects if needed
+- emits final countdown beeps during the last 10 seconds of a match
+
+## Major Features Summary
+### Supports up to 16 cubes
+The peer table and round-robin scheduler are sized for `MAX_CUBES = 16`.
+
+### Event-driven radio timing
+The FMS does not use a slow blocking poll loop. It starts the next poll slot quickly after the previous slot succeeds or times out.
+
+### Integrated operator UI
+The same firmware that runs game logic also serves the scoreboard, control page, and diagnostics pages directly from the ESP32.
+
+### Health-aware cube management
+Each cube has rolling communication history so the UI can distinguish green, yellow, and red health states instead of showing only connected/disconnected.
+
+### Automatic Wi-Fi recovery
+If the Wi-Fi link drops or the IP becomes invalid, the firmware reconnects and rebuilds the peer/channel state.
+
+## Access And Operation
+### Wi-Fi settings
+The FMS connects to:
+- SSID: `minibot_fms`
+
+### mDNS hostnames
+The active hostname depends on the selected FMS ID:
+- FMS 1: `cubic-fms-1.local`
+- FMS 2: `cubic-fms-2.local`
+
+### Main operator endpoints
+- `/`: scoreboard view
+- `/control`: operator control page
+- `/diag`: diagnostics page
 
 ### API endpoints
-- `/api/state` — authoritative JSON snapshot of current field state
-- `/api/diag` — text-based diagnostic summary
-- `/api/wifi` — Wi-Fi technical details
-- `/api/start` — start match
-- `/api/reset` — reset match
-- `/api/identify?i=<index>` — trigger identify on a specific cube
+- `/api/state`
+- `/api/diag`
+- `/api/wifi`
+- `/api/start`
+- `/api/reset`
+- `/api/identify?i=<index>`
+- `/events`
 
-### Live updates
-- `/events` — Server-Sent Events stream for real-time UI updates
+## Build Notes
+This sketch was compiled and validated with the plain ESP32 target.
 
-## Operator Features
-The web UI allows the operator to:
-- start a match
-- stop/reset a match
-- view live score and match time
-- monitor cube health and communication quality
-- identify a specific cube with audible/visual feedback
-- inspect diagnostic and Wi-Fi state
+Typical board selection:
+- Arduino IDE: `ESP32 Dev Module`
+- CLI target: `esp32:esp32:esp32`
 
-## Diagnostic Features
-The FMS includes:
-- onboard diagnostic LED ring behavior
-- Wi-Fi connection monitoring
-- peer health tracking from poll history
-- live JSON snapshot output
-- separate diagnostics page for troubleshooting
-
-## Intended Use
-This firmware is intended for a CubicChaos field controller where one embedded device must manage:
-- all game cubes
+## Relationship To The Cube Firmware
+The FMS is the source of truth for:
 - match timing
-- live scoring
-- operator control
-- diagnostics
-- field-side visibility
+- alliance assignment
+- score calculation
+- identify commands
+- operator interface
 
-## Notes
-- Built around ESP32 Wi-Fi + ESP-NOW communication
-- Uses AsyncWebServer, AsyncTCP, FastLED, mDNS, and LEDC audio
-- Supports up to 16 cubes
-- Designed for low-latency field control with browser-based operation
+The cubes contribute sensing and presentation, but the FMS coordinates the system as a whole.
+

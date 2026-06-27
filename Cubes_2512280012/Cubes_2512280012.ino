@@ -915,13 +915,13 @@ private:
     if(self_->rxq_) (void)self_->rxq_->push_isr(info->src_addr, data, len);
   }
 
-  static void onSentThunk_(const uint8_t* mac, esp_now_send_status_t status){
+  static void onSentThunk_(const esp_now_send_info_t* tx_info, esp_now_send_status_t status){
     if(!self_) return;
-    self_->onSent_(mac, status);
+    self_->onSent_(tx_info, status);
   }
 
-  void onSent_(const uint8_t* mac, esp_now_send_status_t status){
-    (void)mac;
+  void onSent_(const esp_now_send_info_t* tx_info, esp_now_send_status_t status){
+    (void)tx_info;
     txPending_ = false;
     if(status != ESP_NOW_SEND_SUCCESS) txFailCount_++;
   }
