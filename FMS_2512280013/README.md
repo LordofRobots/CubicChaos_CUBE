@@ -51,6 +51,141 @@ flowchart TB
     Engine --> Diag
 ```
 
+## Interface Screenshots
+Representative screenshots of the FMS web interface are included below. These images use realistic example field data so the layout and operator workflow are easy to understand even when hardware is offline.
+
+### Scoreboard view
+![FMS scoreboard](assets/fms-scoreboard.png)
+
+The scoreboard page is the fast readout for match time, alliance scores, current FMS ID, connected cube count, and a direct link to the control page.
+
+### Control view
+![FMS control page](assets/fms-control.png)
+
+The control page is the main operator surface during a match. It combines:
+- live orange and blue scores
+- the match timer and current state
+- large `START` and `STOP` controls
+- compact per-cube health cards with identify buttons
+
+### Diagnostics view
+![FMS diagnostics page](assets/fms-diagnostics.png)
+
+The diagnostics page is the detailed technical view. It exposes Wi-Fi status, ESPNOW channel context, freshness of live data feeds, and a full cube table for troubleshooting.
+
+## User Guide
+This section is written for the person running the field during setup, test, or live operation.
+
+### 1. Power on the FMS
+Before opening the UI:
+- power the FMS controller
+- make sure the `FMS_SEL_PIN` boot input is in the intended position for FMS ID 1 or FMS ID 2
+- allow the controller to join the `minibot_fms` Wi-Fi network
+
+Once booted, the firmware will:
+- play a startup sound
+- light the local diagnostic LEDs
+- connect to Wi-Fi
+- start mDNS and the web server
+- begin accepting cube pair requests over ESP-NOW
+
+### 2. Open the web interface
+You can reach the FMS from a browser using either:
+- the scoreboard page at `/`
+- the control page at `/control`
+- the diagnostics page at `/diag`
+
+Typical hostnames:
+- `http://cubic-fms-1.local/`
+- `http://cubic-fms-2.local/`
+
+If mDNS is not available on the client device, use the IP shown by the FMS serial output or the local display workflow.
+
+### 3. Verify system readiness
+Before starting a match, confirm the following on the control or diagnostics page:
+- the FMS ID matches the intended field side
+- the controller has a valid IP address
+- the connected cube count looks correct
+- cube cards or rows show healthy communication where expected
+- the current state is `standby` or `reset`
+
+The diagnostics page is especially useful here because it shows:
+- Wi-Fi connection health
+- current ESPNOW channel
+- snapshot freshness
+- per-cube health, uptime, protocol version, face, and color state
+
+### 4. Start a match
+From the control page:
+- press `START`
+
+What happens next:
+- the match timeline begins
+- the FMS transitions through `game start` into `in game`
+- cubes start receiving updated system-state and color commands
+- the scoreboard begins counting down from 90 seconds
+- scores update as cube state changes are processed
+
+### 5. Watch the scoreboard during play
+The scoreboard page is designed to be the easiest page to leave visible to players or field staff.
+
+During a live match it shows:
+- remaining time
+- orange alliance score
+- blue alliance score
+- current state
+- connected cube count
+- FMS ID and control-page link
+
+This is the best page for at-a-glance field awareness.
+
+### 6. Use the control page for active operations
+The control page is the main live operations surface.
+
+Use it to:
+- confirm current score and state
+- watch compact cube cards for health and presence
+- identify a specific cube by pressing its `IDENTIFY` button
+- access `/diag` quickly when something looks wrong
+
+When you press `IDENTIFY` for a cube:
+- the FMS sends an identify beep command
+- the cube plays its audible locate pattern
+- the UI marks the cube as identified briefly
+
+### 7. Use the diagnostics page for troubleshooting
+Open `/diag` when you need deeper information than the control page provides.
+
+It is most useful for:
+- checking whether Wi-Fi is connected and has a valid IP
+- confirming the active channel seen by the FMS
+- verifying SSE/snapshot freshness
+- comparing cube health across the full table
+- checking protocol versions and uptime trends
+- reading raw `/api/diag` text and raw `/api/state` JSON
+
+Use this page first when:
+- a cube is missing
+- scores are not changing as expected
+- the web UI looks stale
+- Wi-Fi or ESPNOW behavior seems inconsistent
+
+### 8. Stop or reset the field
+From the control page:
+- press `STOP`
+
+That triggers the reset path and returns the field toward a clean state for the next run. In practice this is the normal way to end a test cycle, clear temporary game state, and prepare for another match.
+
+### 9. Recommended operator workflow
+A simple field-side workflow is:
+1. Boot the FMS and confirm the correct FMS ID.
+2. Power the cubes and wait for pairing.
+3. Open `/control` and `/diag` on an operator device.
+4. Confirm cube count and health.
+5. Start the match.
+6. Watch `/` or `/control` during play.
+7. Use `IDENTIFY` or `/diag` if troubleshooting is needed.
+8. Press `STOP` at the end of the run.
 ## Hardware Used By This Firmware
 ### Main pins
 - `SOUND_PIN = 32`
@@ -318,4 +453,5 @@ The FMS is the source of truth for:
 - operator interface
 
 The cubes contribute sensing and presentation, but the FMS coordinates the system as a whole.
+
 
